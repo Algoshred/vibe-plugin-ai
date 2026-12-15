@@ -179,6 +179,10 @@ export class QueueDatabase {
     return true;
   }
 
+  async deleteBySessionDurable(sessionId: string): Promise<number> {
+    return this.store.deleteWhereDurable((r) => r.sessionId === sessionId);
+  }
+
   close(): void {
     this.emitter.removeAllListeners();
   }

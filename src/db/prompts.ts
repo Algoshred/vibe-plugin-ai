@@ -199,9 +199,14 @@ export class PromptDatabase {
   delete(id: string): boolean {
     const existing = this.getById(id);
     if (!existing) return false;
-    const now = new Date().toISOString();
-    this.store.put({ ...existing, deletedAt: now, updatedAt: now });
-    return true;
+    return this.store.delete(id);
+  }
+
+  /** Permanently and durably erase a prompt template and its stored content. */
+  async deleteDurable(id: string): Promise<boolean> {
+    const existing = this.getById(id);
+    if (!existing) return false;
+    return this.store.deleteDurable(id);
   }
 
   use(id: string): Prompt | null {

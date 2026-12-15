@@ -188,16 +188,25 @@ export function createPromptRoutes(promptDb: PromptDatabase) {
         },
       )
 
-      // ── DELETE /prompts/:id — Soft-delete prompt ─────────────────────
+      // ── DELETE /prompts/:id — Permanently delete prompt ──────────────
       .delete(
         "/prompts/:id",
-        ({ params, set }) => {
-          const deleted = promptDb.delete(params.id);
-          if (!deleted) {
-            set.status = 404;
-            return { error: "Prompt not found" };
+        async ({ params, set }) => {
+          try {
+            const deleted = await promptDb.deleteDurable(params.id);
+            if (!deleted) {
+              set.status = 404;
+              return { error: "Prompt not found" };
+            }
+            return { success: true };
+          } catch (err) {
+            set.status = 500;
+            return {
+              success: false,
+              error:
+                err instanceof Error ? err.message : "Failed to delete prompt",
+            };
           }
-          return { success: true };
         },
         {
           params: t.Object({ id: t.String() }),

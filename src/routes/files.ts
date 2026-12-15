@@ -140,7 +140,7 @@ export function createFileRoutes(deps: FileRouteDeps) {
       // ── DELETE /sessions/:id/files/:fileId — Remove attachment ───────
       .delete(
         "/sessions/:id/files/:fileId",
-        ({ params, set }) => {
+        async ({ params, set }) => {
           const session = sessionDb.getById(params.id);
           if (!session) {
             set.status = 404;
@@ -157,17 +157,39 @@ export function createFileRoutes(deps: FileRouteDeps) {
             return { error: "File not found in this session" };
           }
 
-          // Delete file from disk
+          // Delete file from disk first; propagate I/O errors (other than ENOENT)
+          // while retaining metadata so the caller can safely retry deletion.
           try {
             if (existsSync(file.path)) {
               unlinkSync(file.path);
             }
-          } catch {
-            // Best-effort disk cleanup
+          } catch (err) {
+            const code = (err as NodeJS.ErrnoException)?.code;
+            if (code !== "ENOENT") {
+              set.status = 500;
+              return {
+                success: false,
+                error:
+                  err instanceof Error
+                    ? `Failed to delete file from disk: ${err.message}`
+                    : "Failed to delete file from disk",
+              };
+            }
           }
 
-          fileDb.delete(params.fileId);
-          return { success: true };
+          try {
+            await fileDb.deleteDurable(params.fileId);
+            return { success: true };
+          } catch (err) {
+            set.status = 500;
+            return {
+              success: false,
+              error:
+                err instanceof Error
+                  ? `Failed to delete file record: ${err.message}`
+                  : "Failed to delete file record",
+            };
+          }
         },
         {
           params: t.Object({ id: t.String(), fileId: t.String() }),

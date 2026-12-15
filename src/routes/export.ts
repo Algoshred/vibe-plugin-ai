@@ -14,6 +14,31 @@ export interface ExportRouteDeps {
   logDb: LogDatabase;
 }
 
+const EXPORT_PAGE_SIZE = 5000;
+
+function collectAllSessionLogs(
+  logDb: LogDatabase,
+  sessionId: string,
+): { items: AILogRecord[]; total: number } {
+  const items: AILogRecord[] = [];
+  let offset = 0;
+  let total: number;
+
+  while (true) {
+    const page = logDb.getBySession(sessionId, {
+      limit: EXPORT_PAGE_SIZE,
+      offset,
+    });
+    total = page.total;
+    if (page.items.length === 0) break;
+    items.push(...page.items);
+    if (!page.hasMore) break;
+    offset += page.items.length;
+  }
+
+  return { items, total };
+}
+
 export function createExportRoutes(deps: ExportRouteDeps) {
   const { sessionDb, logDb } = deps;
 
@@ -35,9 +60,52 @@ export function createExportRoutes(deps: ExportRouteDeps) {
             return { error: "Format must be 'json' or 'markdown'" };
           }
 
-          // Fetch all logs for the session
-          const logs = logDb.getBySession(params.id, { limit: 10000 });
+          const hasLimit = query.limit !== undefined;
+          const hasOffset = query.offset !== undefined;
+          let parsedLimit: number | null = null;
+          let parsedOffset = 0;
+
+          if (hasLimit) {
+            parsedLimit = Number(query.limit);
+            if (!Number.isInteger(parsedLimit) || parsedLimit <= 0) {
+              set.status = 400;
+              return { error: "limit must be a positive integer" };
+            }
+          }
+          if (hasOffset) {
+            parsedOffset = Number(query.offset);
+            if (!Number.isInteger(parsedOffset) || parsedOffset < 0) {
+              set.status = 400;
+              return { error: "offset must be a non-negative integer" };
+            }
+          }
+
           const stats = logDb.getSessionStats(params.id);
+
+          let exportedLogs: AILogRecord[];
+          let totalLogs: number;
+          let hasMore: boolean;
+          let nextOffset: number | null;
+
+          if (parsedLimit !== null || hasOffset) {
+            const pageLimit = parsedLimit ?? EXPORT_PAGE_SIZE;
+            const page = logDb.getBySession(params.id, {
+              limit: pageLimit,
+              offset: parsedOffset,
+            });
+            exportedLogs = page.items;
+            totalLogs = page.total;
+            hasMore = page.hasMore;
+            nextOffset = page.hasMore ? parsedOffset + page.items.length : null;
+          } else {
+            // Unbounded full export: page through every record so sessions with
+            // >10,000 logs never silently drop trailing records.
+            const all = collectAllSessionLogs(logDb, params.id);
+            exportedLogs = all.items;
+            totalLogs = all.total;
+            hasMore = false;
+            nextOffset = null;
+          }
 
           if (format === "json") {
             return {
@@ -53,23 +121,46 @@ export function createExportRoutes(deps: ExportRouteDeps) {
                 updatedAt: session.updatedAt,
                 terminatedAt: session.terminatedAt,
               },
-              logs: logs.items,
+              logs: exportedLogs,
               logStats: stats,
+              hasMore,
+              nextOffset,
+              pagination: {
+                total: totalLogs,
+                returned: exportedLogs.length,
+                offset: parsedOffset,
+                limit: parsedLimit,
+                hasMore,
+                nextOffset,
+              },
               exportedAt: new Date().toISOString(),
             };
           }
 
           // Markdown format
-          const markdown = formatSessionMarkdown(session, logs.items, stats);
+          const markdown = formatSessionMarkdown(
+            session,
+            exportedLogs,
+            stats,
+            hasMore ? { offset: parsedOffset, nextOffset } : undefined,
+          );
           set.headers["content-type"] = "text/markdown; charset=utf-8";
           set.headers["content-disposition"] =
             `attachment; filename="session-${session.id}.md"`;
+          set.headers["x-total-logs"] = String(totalLogs);
+          set.headers["x-returned-logs"] = String(exportedLogs.length);
+          set.headers["x-has-more"] = String(hasMore);
+          if (nextOffset !== null) {
+            set.headers["x-next-offset"] = String(nextOffset);
+          }
           return markdown;
         },
         {
           params: t.Object({ id: t.String() }),
           query: t.Object({
             format: t.Optional(t.String()),
+            limit: t.Optional(t.String()),
+            offset: t.Optional(t.String()),
           }),
         },
       )
@@ -95,6 +186,7 @@ function formatSessionMarkdown(
     totalDurationMs: number;
     logsByType: Record<string, number>;
   },
+  continuation?: { offset: number; nextOffset: number | null },
 ): string {
   const lines: string[] = [];
 
@@ -116,6 +208,7 @@ function formatSessionMarkdown(
   lines.push("## Stats");
   lines.push("");
   lines.push(`- **Total logs**: ${stats.totalLogs}`);
+  lines.push(`- **Exported logs**: ${logs.length}`);
   lines.push(`- **Input tokens**: ${stats.totalInputTokens.toLocaleString()}`);
   lines.push(
     `- **Output tokens**: ${stats.totalOutputTokens.toLocaleString()}`,
@@ -158,6 +251,13 @@ function formatSessionMarkdown(
 
     lines.push("");
     lines.push("---");
+    lines.push("");
+  }
+
+  if (continuation && continuation.nextOffset !== null) {
+    lines.push(
+      `*Truncated page export (offset=${continuation.offset}, nextOffset=${continuation.nextOffset}, totalLogs=${stats.totalLogs}).*`,
+    );
     lines.push("");
   }
 

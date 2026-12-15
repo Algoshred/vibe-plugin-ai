@@ -134,6 +134,10 @@ export class LogDatabase {
     return this.store.deleteWhere((r) => r.sessionId === sessionId);
   }
 
+  async deleteBySessionDurable(sessionId: string): Promise<number> {
+    return this.store.deleteWhereDurable((r) => r.sessionId === sessionId);
+  }
+
   close(): void {
     /* no-op */
   }
