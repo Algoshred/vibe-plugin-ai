@@ -50,6 +50,7 @@ const NAMESPACE = "ai:logs";
 
 export class LogDatabase {
   readonly store: KVStore<AILogRecord>;
+  private readonly purgedSessionIds = new Set<string>();
 
   constructor(storage: StorageProvider, logger?: KVLogger) {
     this.store = new KVStore(storage, NAMESPACE, "id", logger);
@@ -57,6 +58,14 @@ export class LogDatabase {
 
   async hydrate(): Promise<void> {
     await this.store.hydrate();
+  }
+
+  /**
+   * Mark a session as purged so late-settling in-flight writers cannot
+   * re-populate orphaned log entries after permanent deletion.
+   */
+  markSessionPurged(sessionId: string): void {
+    this.purgedSessionIds.add(sessionId);
   }
 
   append(input: CreateLogInput): AILogRecord {
@@ -72,6 +81,9 @@ export class LogDatabase {
       agentMetadata: input.agentMetadata || {},
       createdAt: new Date().toISOString(),
     };
+    if (this.purgedSessionIds.has(input.sessionId)) {
+      return rec;
+    }
     this.store.put(rec);
     return rec;
   }

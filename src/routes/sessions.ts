@@ -70,9 +70,22 @@ async function purgeSessionCascade(
 }> {
   const provider = deps.getAIProvider(agentType) as
     | {
+        cancelRequest?: (sessionId: string) => Promise<void>;
         destroySession?: (sessionId: string) => Promise<void>;
       }
     | undefined;
+
+  // Quiesce any in-flight writer before purging records so late completions
+  // cannot re-persist orphaned logs for the deleted session.
+  deps.logDb.markSessionPurged(sessionId);
+
+  if (provider?.cancelRequest) {
+    try {
+      await provider.cancelRequest(sessionId);
+    } catch {
+      // Best-effort cancellation of any active prompt request
+    }
+  }
 
   if (provider?.destroySession) {
     try {
