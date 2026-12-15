@@ -125,6 +125,10 @@ export class DispatchedPromptDatabase {
       .slice(0, limit ?? 10);
   }
 
+  async deleteBySessionDurable(sessionId: string): Promise<number> {
+    return this.store.deleteWhereDurable((r) => r.sessionId === sessionId);
+  }
+
   close(): void {
     /* no-op */
   }

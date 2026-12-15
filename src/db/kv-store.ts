@@ -130,6 +130,26 @@ export class KVStore<T extends object> {
     return existed;
   }
 
+  /**
+   * Durable variant of {@link delete}: awaits storage deletion BEFORE removing
+   * the key from the in-memory cache so failures are propagated and the caller
+   * can safely retry erasure.
+   */
+  async deleteDurable(id: string): Promise<boolean> {
+    if (!this.cache.has(id)) return false;
+    try {
+      await this.storage.delete(this.namespace, id);
+    } catch (err) {
+      this.logger?.error(
+        "kv-store",
+        `[${this.namespace}] durable delete ${id} failed: ${String(err)}`,
+      );
+      throw err;
+    }
+    this.cache.delete(id);
+    return true;
+  }
+
   deleteWhere(pred: (r: T) => boolean): number {
     let n = 0;
     for (const [id, rec] of this.cache.entries()) {
@@ -147,6 +167,39 @@ export class KVStore<T extends object> {
       }
     }
     return n;
+  }
+
+  /**
+   * Durable variant of {@link deleteWhere}: awaits storage deletion for every
+   * matching record and retains any failed keys in cache so retries succeed.
+   */
+  async deleteWhereDurable(pred: (r: T) => boolean): Promise<number> {
+    const matchingIds: string[] = [];
+    for (const [id, rec] of this.cache.entries()) {
+      if (pred(rec)) matchingIds.push(id);
+    }
+    let deleted = 0;
+    const failures: Array<{ id: string; error: string }> = [];
+    for (const id of matchingIds) {
+      try {
+        await this.storage.delete(this.namespace, id);
+        this.cache.delete(id);
+        deleted++;
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        this.logger?.error(
+          "kv-store",
+          `[${this.namespace}] durable delete ${id} failed: ${message}`,
+        );
+        failures.push({ id, error: message });
+      }
+    }
+    if (failures.length > 0) {
+      throw new Error(
+        `KVStore[${this.namespace}] failed to delete ${failures.length} of ${matchingIds.length} record(s): ${failures[0]?.error}`,
+      );
+    }
+    return deleted;
   }
 
   clear(): void {

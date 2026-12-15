@@ -155,6 +155,11 @@ export class SessionDatabase {
     return true;
   }
 
+  /** Permanently and durably erase a session record from local storage. */
+  async purge(id: string): Promise<boolean> {
+    return this.store.deleteDurable(id);
+  }
+
   close(): void {
     /* KVStore is fire-and-forget; nothing to close. */
   }

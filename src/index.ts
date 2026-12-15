@@ -748,6 +748,9 @@ export const createPlugin: VibePluginFactory = (
         createSessionRoutes({
           sessionDb: getSessionDb(),
           logDb: getLogDb(),
+          dispatchDb: getDispatchDb(),
+          fileDb: getFileDb(),
+          queueDb: getQueueDb(),
           getAIProvider,
           listAIProviders,
         }),

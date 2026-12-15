@@ -71,8 +71,16 @@ export class FileDatabase {
     return this.store.delete(id);
   }
 
+  async deleteDurable(id: string): Promise<boolean> {
+    return this.store.deleteDurable(id);
+  }
+
   deleteBySession(sessionId: string): number {
     return this.store.deleteWhere((r) => r.sessionId === sessionId);
+  }
+
+  async deleteBySessionDurable(sessionId: string): Promise<number> {
+    return this.store.deleteWhereDurable((r) => r.sessionId === sessionId);
   }
 
   close(): void {

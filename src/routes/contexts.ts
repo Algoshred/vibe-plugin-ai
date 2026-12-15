@@ -159,16 +159,25 @@ export function createContextRoutes(contextDb: ContextDatabase) {
         },
       )
 
-      // ── DELETE /contexts/:id — Soft-delete context ────────────────────
+      // ── DELETE /contexts/:id — Permanently delete context ────────────
       .delete(
         "/contexts/:id",
-        ({ params, set }) => {
-          const deleted = contextDb.delete(params.id);
-          if (!deleted) {
-            set.status = 404;
-            return { error: "Context not found" };
+        async ({ params, set }) => {
+          try {
+            const deleted = await contextDb.deleteDurable(params.id);
+            if (!deleted) {
+              set.status = 404;
+              return { error: "Context not found" };
+            }
+            return { success: true };
+          } catch (err) {
+            set.status = 500;
+            return {
+              success: false,
+              error:
+                err instanceof Error ? err.message : "Failed to delete context",
+            };
           }
-          return { success: true };
         },
         {
           params: t.Object({ id: t.String() }),

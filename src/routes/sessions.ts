@@ -7,8 +7,14 @@
  */
 
 import { Elysia, t } from "elysia";
+import { existsSync, rmSync, unlinkSync } from "node:fs";
+import { join } from "node:path";
 import type { SessionDatabase, SessionStatus } from "../db/sessions.js";
 import type { LogDatabase } from "../db/logs.js";
+import type { DispatchedPromptDatabase } from "../db/dispatched-prompts.js";
+import type { FileDatabase } from "../db/files.js";
+import type { QueueDatabase } from "../db/queue.js";
+import { getDataDir } from "../db/data-dir.js";
 import type { ProviderMode } from "../provider.js";
 
 interface AIProviderSummary {
@@ -37,8 +43,99 @@ function providerSupportsMode(
 export interface SessionRouteDeps {
   sessionDb: SessionDatabase;
   logDb: LogDatabase;
+  dispatchDb?: DispatchedPromptDatabase;
+  fileDb?: FileDatabase;
+  queueDb?: QueueDatabase;
   getAIProvider: (agentType: string) => unknown | undefined;
   listAIProviders: () => AIProviderSummary[];
+}
+
+/**
+ * Permanently purge a session and all related local artifacts:
+ * attachment files on disk, attachment metadata, session logs, dispatched
+ * prompt copies, queue entries, and finally the session record itself.
+ *
+ * The session record is deleted LAST so that if any dependent erasure step
+ * fails, the session remains addressable and the caller can safely retry.
+ */
+async function purgeSessionCascade(
+  sessionId: string,
+  agentType: string,
+  deps: SessionRouteDeps,
+): Promise<{
+  logsDeleted: number;
+  dispatchedPromptsDeleted: number;
+  filesDeleted: number;
+  queueItemsDeleted: number;
+}> {
+  const provider = deps.getAIProvider(agentType) as
+    | {
+        cancelRequest?: (sessionId: string) => Promise<void>;
+        destroySession?: (sessionId: string) => Promise<void>;
+      }
+    | undefined;
+
+  // Quiesce any in-flight writer before purging records so late completions
+  // cannot re-persist orphaned logs for the deleted session.
+  deps.logDb.markSessionPurged(sessionId);
+
+  if (provider?.cancelRequest) {
+    try {
+      await provider.cancelRequest(sessionId);
+    } catch {
+      // Best-effort cancellation of any active prompt request
+    }
+  }
+
+  if (provider?.destroySession) {
+    try {
+      await provider.destroySession(sessionId);
+    } catch {
+      // Best-effort provider runtime teardown
+    }
+  }
+
+  let filesDeleted = 0;
+  if (deps.fileDb) {
+    const files = deps.fileDb.list(sessionId);
+    for (const file of files) {
+      try {
+        if (existsSync(file.path)) {
+          unlinkSync(file.path);
+        }
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException)?.code;
+        if (code !== "ENOENT") {
+          throw new Error(
+            `Failed to delete attachment file '${file.filename}': ${err instanceof Error ? err.message : String(err)}`,
+            { cause: err },
+          );
+        }
+      }
+    }
+    const sessionFilesDir = join(getDataDir(), "ai-files", sessionId);
+    if (existsSync(sessionFilesDir)) {
+      rmSync(sessionFilesDir, { recursive: true, force: true });
+    }
+    filesDeleted = await deps.fileDb.deleteBySessionDurable(sessionId);
+  }
+
+  const logsDeleted = await deps.logDb.deleteBySessionDurable(sessionId);
+  const dispatchedPromptsDeleted = deps.dispatchDb
+    ? await deps.dispatchDb.deleteBySessionDurable(sessionId)
+    : 0;
+  const queueItemsDeleted = deps.queueDb
+    ? await deps.queueDb.deleteBySessionDurable(sessionId)
+    : 0;
+
+  await deps.sessionDb.purge(sessionId);
+
+  return {
+    logsDeleted,
+    dispatchedPromptsDeleted,
+    filesDeleted,
+    queueItemsDeleted,
+  };
 }
 
 export function createSessionRoutes(deps: SessionRouteDeps) {
@@ -592,35 +689,61 @@ export function createSessionRoutes(deps: SessionRouteDeps) {
         },
       )
 
-      // ── DELETE /sessions/:id — Terminate session ──────────────────────
+      // ── DELETE /sessions/:id — Purge session & related content ────────
       .delete(
         "/sessions/:id",
-        async ({ params, set }) => {
+        async ({ params, query, set }) => {
           const session = sessionDb.getById(params.id);
           if (!session) {
             set.status = 404;
             return { error: "Session not found" };
           }
 
-          const provider = getAIProvider(session.agentType) as
-            | {
-                destroySession?: (sessionId: string) => Promise<void>;
+          // Explicit terminate-only mode preserves the record as terminated;
+          // default DELETE permanently erases the session and all stored content.
+          if (query?.mode === "terminate") {
+            const provider = getAIProvider(session.agentType) as
+              | {
+                  destroySession?: (sessionId: string) => Promise<void>;
+                }
+              | undefined;
+            if (provider?.destroySession) {
+              try {
+                await provider.destroySession(params.id);
+              } catch {
+                // Best-effort cleanup
               }
-            | undefined;
-
-          // Destroy provider session
-          if (provider?.destroySession) {
-            try {
-              await provider.destroySession(params.id);
-            } catch {
-              // Best-effort cleanup
             }
+            sessionDb.terminate(params.id);
+            return { success: true, terminated: true, purged: false };
           }
 
-          sessionDb.terminate(params.id);
-          return { success: true };
+          try {
+            const purged = await purgeSessionCascade(
+              params.id,
+              session.agentType,
+              deps,
+            );
+            return { success: true, purged: true, ...purged };
+          } catch (err) {
+            set.status = 500;
+            return {
+              success: false,
+              error:
+                err instanceof Error ? err.message : "Failed to delete session",
+            };
+          }
         },
-        { params: t.Object({ id: t.String() }) },
+        {
+          params: t.Object({ id: t.String() }),
+          query: t.Optional(
+            t.Object({
+              mode: t.Optional(
+                t.Union([t.Literal("purge"), t.Literal("terminate")]),
+              ),
+            }),
+          ),
+        },
       )
 
       // ── PUT /sessions/:id/name — Rename session ─────────────────────
@@ -721,7 +844,7 @@ export function createSessionRoutes(deps: SessionRouteDeps) {
         },
       )
 
-      // ── POST /sessions/bulk-delete — Delete multiple sessions ────────
+      // ── POST /sessions/bulk-delete — Purge multiple sessions ──────────
       .post(
         "/sessions/bulk-delete",
         async ({ body, set }) => {
@@ -743,22 +866,19 @@ export function createSessionRoutes(deps: SessionRouteDeps) {
               continue;
             }
 
-            const provider = getAIProvider(session.agentType) as
-              | {
-                  destroySession?: (sessionId: string) => Promise<void>;
-                }
-              | undefined;
-
-            if (provider?.destroySession) {
-              try {
-                await provider.destroySession(id);
-              } catch {
-                // Best-effort cleanup
-              }
+            try {
+              await purgeSessionCascade(id, session.agentType, deps);
+              results.push({ id, success: true });
+            } catch (err) {
+              results.push({
+                id,
+                success: false,
+                error:
+                  err instanceof Error
+                    ? err.message
+                    : "Failed to purge session",
+              });
             }
-
-            sessionDb.terminate(id);
-            results.push({ id, success: true });
           }
 
           return {
