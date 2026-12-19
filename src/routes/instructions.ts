@@ -1,60 +1,138 @@
 /**
- * Instruction-file REST API Routes
+ * Instruction-file REST API Routes (BOFF-25847)
  *
- * CRUDL of AGENTS.md / CLAUDE.md / GEMINI.md (and safe custom names) inside a
- * session's working directory, so the LLM CLI picks them up. The backend is the
- * shareable source of truth; on session open the frontend pushes each linked
- * instruction file here via the AI proxy.
+ * CRUDL + safe KV-manifest sync of AGENTS.md / CLAUDE.md / GEMINI.md (and safe
+ * custom names) inside a session's working directory, so the LLM CLI picks them
+ * up.
+ *
+ * Security & safety invariants:
+ *  - Strict filename validation (no `/`, `\`, `..`, null bytes).
+ *  - `realpath` containment verification inside `workingDirectory` (and the
+ *    session's configured `workingDirectory` when `sessionId` is supplied).
+ *  - Refuses dangling symlinks, symlinks escaping `workingDirectory`, and any
+ *    write/delete through a symbolic link.
+ *  - Rejects oversized payloads (HTTP 413).
+ *  - Tracks ONLY VibeControls-written files + SHA-256 hashes in a durable KV
+ *    manifest (`InstructionManifestDatabase`) so sync and delete NEVER
+ *    unexpectedly overwrite or delete user-authored or locally edited files.
  *
  * Mounted under /api/ai by the plugin system. Deletes are exposed as POST
  * (/instructions/delete) because the backend AI proxy only forwards GET/POST.
  */
 
 import { Elysia, t } from "elysia";
-import { existsSync, mkdirSync } from "node:fs";
 import { readFile, unlink } from "node:fs/promises";
 import type { SessionDatabase } from "../db/sessions.js";
-import { safeBasename, safeJoinWithin } from "./safe-fs.js";
+import {
+  sha256Hex,
+  type InstructionManifestDatabase,
+} from "../db/instruction-manifest.js";
+import {
+  resolveContainedInstructionFile,
+  resolveSafeWorkingDir,
+} from "./safe-fs.js";
+
+/** Max size for a single instruction file payload (256 KiB). */
+export const MAX_INSTRUCTION_FILE_BYTES = 256 * 1024;
+/** Max number of files accepted in a single /instructions/sync call. */
+export const MAX_SYNC_FILES = 50;
+/** Max combined UTF-8 payload size across all files in /instructions/sync (1 MiB). */
+export const MAX_SYNC_TOTAL_BYTES = 1024 * 1024;
 
 export interface InstructionRouteDeps {
   sessionDb: SessionDatabase;
+  manifestDb?: InstructionManifestDatabase;
 }
 
 // Canonical names the LLM CLIs read from cwd, plus a conservative custom allow.
 const CANONICAL = new Set(["AGENTS.md", "CLAUDE.md", "GEMINI.md"]);
 
-/** Resolve the working directory from an explicit value or the session config. */
-function resolveWorkingDir(
+interface ResolvedWorkingDirInput {
+  workingDir: string;
+  sessionRoot?: string;
+}
+
+/**
+ * Resolve the working directory from an explicit value and/or session config.
+ * When a session already specifies a workingDirectory, it is returned as
+ * `sessionRoot` so any explicit `workingDirectory` override must stay contained
+ * within it.
+ */
+function resolveWorkingDirInput(
   sessionDb: SessionDatabase,
   sessionId?: string,
   workingDirectory?: string,
-): string | null {
-  if (workingDirectory && workingDirectory.trim())
-    return workingDirectory.trim();
+): ResolvedWorkingDirInput | null {
+  let sessionRoot: string | undefined;
   if (sessionId) {
     const session = sessionDb.getById(sessionId);
     const wd = (session?.config as Record<string, unknown> | undefined)
       ?.workingDirectory;
-    if (typeof wd === "string" && wd.trim()) return wd.trim();
+    if (typeof wd === "string" && wd.trim()) {
+      sessionRoot = wd.trim();
+    }
+  }
+
+  if (workingDirectory && workingDirectory.trim()) {
+    return { workingDir: workingDirectory.trim(), sessionRoot };
+  }
+  if (sessionRoot) {
+    return { workingDir: sessionRoot, sessionRoot };
   }
   return null;
 }
 
+export interface InstructionSyncConflict {
+  filename: string;
+  path: string;
+  code:
+    "UNMANAGED_FILE_CONFLICT" | "LOCAL_MODIFICATION_CONFLICT" | "UNSAFE_PATH";
+  reason: string;
+  managed: boolean;
+}
+
+export interface InstructionSyncFileResult {
+  filename: string;
+  path: string;
+  status:
+    | "written"
+    | "updated"
+    | "overwritten"
+    | "unchanged"
+    | "removed"
+    | "conflict";
+  bytes?: number;
+  contentHash?: string;
+  managed: boolean;
+  reason?: string;
+}
+
 export function createInstructionRoutes(deps: InstructionRouteDeps) {
-  const { sessionDb } = deps;
+  const { sessionDb, manifestDb } = deps;
 
   return (
     new Elysia()
-      // ── POST /instructions — write/overwrite an instruction file ──────
+      // ── POST /instructions — write/update a single instruction file ───
       .post(
         "/instructions",
         async ({ body, set }) => {
-          const workingDir = resolveWorkingDir(
+          const contentBytes = Buffer.byteLength(body.content, "utf8");
+          if (contentBytes > MAX_INSTRUCTION_FILE_BYTES) {
+            set.status = 413;
+            return {
+              error: `Instruction file '${body.filename}' exceeds maximum size of ${MAX_INSTRUCTION_FILE_BYTES} bytes`,
+              code: "PAYLOAD_TOO_LARGE",
+              bytes: contentBytes,
+              maxBytes: MAX_INSTRUCTION_FILE_BYTES,
+            };
+          }
+
+          const wdInput = resolveWorkingDirInput(
             sessionDb,
             body.sessionId,
             body.workingDirectory,
           );
-          if (!workingDir) {
+          if (!wdInput) {
             set.status = 400;
             return {
               error:
@@ -62,21 +140,116 @@ export function createInstructionRoutes(deps: InstructionRouteDeps) {
             };
           }
 
-          let filePath: string;
+          let rootRealPath: string;
+          let target: { filename: string; filePath: string; exists: boolean };
           try {
-            const base = safeBasename(body.filename);
-            filePath = safeJoinWithin(workingDir, base);
+            const resolvedDir = await resolveSafeWorkingDir(
+              wdInput.workingDir,
+              {
+                allowCreate: true,
+                allowedRoot: wdInput.sessionRoot,
+              },
+            );
+            rootRealPath = resolvedDir.realPath;
+            target = await resolveContainedInstructionFile(
+              rootRealPath,
+              body.filename,
+              { forWrite: true },
+            );
           } catch (err) {
             set.status = 400;
             return {
-              error: err instanceof Error ? err.message : "Invalid filename",
+              error: err instanceof Error ? err.message : "Invalid path",
             };
           }
 
+          const newHash = sha256Hex(body.content);
+          const manifestEntry =
+            manifestDb?.getFile(rootRealPath, target.filename) ?? null;
+
+          if (target.exists) {
+            let diskHash: string;
+            try {
+              const diskBytes = await readFile(target.filePath);
+              diskHash = sha256Hex(diskBytes);
+            } catch (err) {
+              set.status = 500;
+              return {
+                error:
+                  err instanceof Error
+                    ? err.message
+                    : "Failed to read existing instruction file",
+              };
+            }
+
+            if (!manifestEntry && !body.force) {
+              set.status = 409;
+              return {
+                error: `Refusing to overwrite unmanaged local file '${target.filename}' without force=true`,
+                code: "UNMANAGED_FILE_CONFLICT",
+                filename: target.filename,
+                path: target.filePath,
+                managed: false,
+              };
+            }
+
+            if (
+              manifestEntry &&
+              diskHash !== manifestEntry.contentHash &&
+              !body.force
+            ) {
+              set.status = 409;
+              return {
+                error: `Refusing to overwrite locally modified instruction file '${target.filename}' without force=true`,
+                code: "LOCAL_MODIFICATION_CONFLICT",
+                filename: target.filename,
+                path: target.filePath,
+                managed: true,
+              };
+            }
+
+            if (manifestEntry && diskHash === newHash) {
+              const now = new Date().toISOString();
+              if (
+                manifestDb &&
+                (body.sourceId !== manifestEntry.sourceId ||
+                  body.sourceScope !== manifestEntry.sourceScope)
+              ) {
+                await manifestDb.upsertFileDurable(rootRealPath, {
+                  filename: target.filename,
+                  contentHash: newHash,
+                  bytes: contentBytes,
+                  sourceId: body.sourceId ?? manifestEntry.sourceId,
+                  sourceScope: body.sourceScope ?? manifestEntry.sourceScope,
+                  now,
+                });
+              }
+              set.status = 200;
+              return {
+                path: target.filePath,
+                filename: target.filename,
+                bytes: contentBytes,
+                contentHash: newHash,
+                status: "unchanged" as const,
+                managed: true,
+                deliveredAt: manifestEntry.updatedAt,
+              };
+            }
+          }
+
+          const now = new Date().toISOString();
           try {
-            if (!existsSync(workingDir))
-              mkdirSync(workingDir, { recursive: true });
-            await Bun.write(filePath, body.content);
+            await Bun.write(target.filePath, body.content);
+            if (manifestDb) {
+              await manifestDb.upsertFileDurable(rootRealPath, {
+                filename: target.filename,
+                contentHash: newHash,
+                bytes: contentBytes,
+                sourceId: body.sourceId,
+                sourceScope: body.sourceScope,
+                now,
+              });
+            }
           } catch (err) {
             set.status = 500;
             return {
@@ -87,10 +260,21 @@ export function createInstructionRoutes(deps: InstructionRouteDeps) {
             };
           }
 
+          const status = !target.exists
+            ? "written"
+            : body.force && !manifestEntry
+              ? "overwritten"
+              : "updated";
+
           set.status = 201;
           return {
-            path: filePath,
-            bytes: Buffer.byteLength(body.content, "utf8"),
+            path: target.filePath,
+            filename: target.filename,
+            bytes: contentBytes,
+            contentHash: newHash,
+            status,
+            managed: true,
+            deliveredAt: now,
           };
         },
         {
@@ -99,6 +283,338 @@ export function createInstructionRoutes(deps: InstructionRouteDeps) {
             content: t.String(),
             sessionId: t.Optional(t.String()),
             workingDirectory: t.Optional(t.String()),
+            force: t.Optional(t.Boolean()),
+            sourceId: t.Optional(t.String()),
+            sourceScope: t.Optional(t.String()),
+          }),
+        },
+      )
+
+      // ── POST /instructions/sync — safe KV-manifest sync ───────────────
+      .post(
+        "/instructions/sync",
+        async ({ body, set }) => {
+          if (body.files.length > MAX_SYNC_FILES) {
+            set.status = 413;
+            return {
+              error: `Too many instruction files (${body.files.length}); maximum is ${MAX_SYNC_FILES}`,
+              code: "PAYLOAD_TOO_LARGE",
+              maxFiles: MAX_SYNC_FILES,
+            };
+          }
+
+          let totalBytes = 0;
+          for (const file of body.files) {
+            const bytes = Buffer.byteLength(file.content, "utf8");
+            if (bytes > MAX_INSTRUCTION_FILE_BYTES) {
+              set.status = 413;
+              return {
+                error: `Instruction file '${file.filename}' exceeds maximum size of ${MAX_INSTRUCTION_FILE_BYTES} bytes`,
+                code: "PAYLOAD_TOO_LARGE",
+                filename: file.filename,
+                bytes,
+                maxBytes: MAX_INSTRUCTION_FILE_BYTES,
+              };
+            }
+            totalBytes += bytes;
+            if (totalBytes > MAX_SYNC_TOTAL_BYTES) {
+              set.status = 413;
+              return {
+                error: `Total instruction sync payload exceeds maximum size of ${MAX_SYNC_TOTAL_BYTES} bytes`,
+                code: "PAYLOAD_TOO_LARGE",
+                totalBytes,
+                maxTotalBytes: MAX_SYNC_TOTAL_BYTES,
+              };
+            }
+          }
+
+          const wdInput = resolveWorkingDirInput(
+            sessionDb,
+            body.sessionId,
+            body.workingDirectory,
+          );
+          if (!wdInput) {
+            set.status = 400;
+            return {
+              error:
+                "A sessionId with a workingDirectory, or an explicit workingDirectory, is required",
+            };
+          }
+
+          let rootRealPath: string;
+          const validatedInputs: Array<{
+            filename: string;
+            filePath: string;
+            exists: boolean;
+            content: string;
+            bytes: number;
+            sourceId?: string;
+            sourceScope?: string;
+          }> = [];
+
+          // Validate working directory AND every requested filename / symlink
+          // BEFORE mutating anything on disk so a single traversal or symlink
+          // escape fails the request cleanly with HTTP 400.
+          try {
+            const resolvedDir = await resolveSafeWorkingDir(
+              wdInput.workingDir,
+              {
+                allowCreate: true,
+                allowedRoot: wdInput.sessionRoot,
+              },
+            );
+            rootRealPath = resolvedDir.realPath;
+
+            // Deduplicate by validated filename (later entry wins so callers
+            // can pass `[...vibeFiles, ...agentFiles]` with clear precedence).
+            const deduped = new Map<
+              string,
+              {
+                filename: string;
+                filePath: string;
+                exists: boolean;
+                content: string;
+                bytes: number;
+                sourceId?: string;
+                sourceScope?: string;
+              }
+            >();
+            for (const file of body.files) {
+              const target = await resolveContainedInstructionFile(
+                rootRealPath,
+                file.filename,
+                { forWrite: true },
+              );
+              deduped.set(target.filename, {
+                filename: target.filename,
+                filePath: target.filePath,
+                exists: target.exists,
+                content: file.content,
+                bytes: Buffer.byteLength(file.content, "utf8"),
+                sourceId: file.sourceId,
+                sourceScope: file.sourceScope,
+              });
+            }
+            validatedInputs.push(...deduped.values());
+          } catch (err) {
+            set.status = 400;
+            return {
+              error: err instanceof Error ? err.message : "Invalid path",
+            };
+          }
+
+          const syncedAt = new Date().toISOString();
+          const written: string[] = [];
+          const updated: string[] = [];
+          const unchanged: string[] = [];
+          const removed: string[] = [];
+          const conflicts: InstructionSyncConflict[] = [];
+          const results: InstructionSyncFileResult[] = [];
+          const incomingNames = new Set(
+            validatedInputs.map((item) => item.filename),
+          );
+
+          for (const item of validatedInputs) {
+            const newHash = sha256Hex(item.content);
+            const manifestEntry =
+              manifestDb?.getFile(rootRealPath, item.filename) ?? null;
+
+            if (item.exists) {
+              const diskBytes = await readFile(item.filePath);
+              const diskHash = sha256Hex(diskBytes);
+
+              if (!manifestEntry && !body.force) {
+                const reason = `Local file '${item.filename}' exists and is not managed by VibeControls; pass force=true to overwrite`;
+                conflicts.push({
+                  filename: item.filename,
+                  path: item.filePath,
+                  code: "UNMANAGED_FILE_CONFLICT",
+                  reason,
+                  managed: false,
+                });
+                results.push({
+                  filename: item.filename,
+                  path: item.filePath,
+                  status: "conflict",
+                  managed: false,
+                  reason,
+                });
+                continue;
+              }
+
+              if (
+                manifestEntry &&
+                diskHash !== manifestEntry.contentHash &&
+                !body.force
+              ) {
+                const reason = `Instruction file '${item.filename}' was modified locally after VibeControls wrote it; pass force=true to overwrite`;
+                conflicts.push({
+                  filename: item.filename,
+                  path: item.filePath,
+                  code: "LOCAL_MODIFICATION_CONFLICT",
+                  reason,
+                  managed: true,
+                });
+                results.push({
+                  filename: item.filename,
+                  path: item.filePath,
+                  status: "conflict",
+                  managed: true,
+                  reason,
+                });
+                continue;
+              }
+
+              if (manifestEntry && diskHash === newHash) {
+                unchanged.push(item.filename);
+                results.push({
+                  filename: item.filename,
+                  path: item.filePath,
+                  status: "unchanged",
+                  bytes: item.bytes,
+                  contentHash: newHash,
+                  managed: true,
+                });
+                continue;
+              }
+            }
+
+            await Bun.write(item.filePath, item.content);
+            if (manifestDb) {
+              await manifestDb.upsertFileDurable(rootRealPath, {
+                filename: item.filename,
+                contentHash: newHash,
+                bytes: item.bytes,
+                sourceId: item.sourceId,
+                sourceScope: item.sourceScope,
+                now: syncedAt,
+              });
+            }
+
+            if (!item.exists) {
+              written.push(item.filename);
+              results.push({
+                filename: item.filename,
+                path: item.filePath,
+                status: "written",
+                bytes: item.bytes,
+                contentHash: newHash,
+                managed: true,
+              });
+            } else {
+              const status =
+                body.force && !manifestEntry ? "overwritten" : "updated";
+              updated.push(item.filename);
+              results.push({
+                filename: item.filename,
+                path: item.filePath,
+                status,
+                bytes: item.bytes,
+                contentHash: newHash,
+                managed: true,
+              });
+            }
+          }
+
+          // Prune ONLY files previously recorded in the KV manifest that are no
+          // longer in the desired set. Never touches user-authored files.
+          const shouldPrune = body.prune !== false;
+          if (shouldPrune && manifestDb) {
+            const tracked = manifestDb.listFiles(rootRealPath);
+            for (const entry of tracked) {
+              if (incomingNames.has(entry.filename)) continue;
+
+              let target: {
+                filename: string;
+                filePath: string;
+                exists: boolean;
+              };
+              try {
+                target = await resolveContainedInstructionFile(
+                  rootRealPath,
+                  entry.filename,
+                  { forWrite: true },
+                );
+              } catch (err) {
+                const reason =
+                  err instanceof Error
+                    ? err.message
+                    : "Unsafe path during prune";
+                conflicts.push({
+                  filename: entry.filename,
+                  path: entry.filename,
+                  code: "UNSAFE_PATH",
+                  reason,
+                  managed: true,
+                });
+                continue;
+              }
+
+              if (target.exists) {
+                const diskBytes = await readFile(target.filePath);
+                const diskHash = sha256Hex(diskBytes);
+                if (diskHash !== entry.contentHash && !body.force) {
+                  const reason = `Refusing to prune '${entry.filename}' because it was modified locally; pass force=true to remove`;
+                  conflicts.push({
+                    filename: entry.filename,
+                    path: target.filePath,
+                    code: "LOCAL_MODIFICATION_CONFLICT",
+                    reason,
+                    managed: true,
+                  });
+                  results.push({
+                    filename: entry.filename,
+                    path: target.filePath,
+                    status: "conflict",
+                    managed: true,
+                    reason,
+                  });
+                  continue;
+                }
+                await unlink(target.filePath);
+              }
+
+              await manifestDb.removeFileDurable(rootRealPath, entry.filename);
+              removed.push(entry.filename);
+              results.push({
+                filename: entry.filename,
+                path: target.filePath,
+                status: "removed",
+                managed: false,
+              });
+            }
+          }
+
+          const managedFiles = manifestDb
+            ? manifestDb.listFiles(rootRealPath).map((e) => e.filename)
+            : [];
+
+          return {
+            workingDirectory: rootRealPath,
+            syncedAt,
+            written,
+            updated,
+            unchanged,
+            removed,
+            conflicts,
+            results,
+            managedFiles,
+          };
+        },
+        {
+          body: t.Object({
+            files: t.Array(
+              t.Object({
+                filename: t.String({ minLength: 1 }),
+                content: t.String(),
+                sourceId: t.Optional(t.String()),
+                sourceScope: t.Optional(t.String()),
+              }),
+            ),
+            sessionId: t.Optional(t.String()),
+            workingDirectory: t.Optional(t.String()),
+            prune: t.Optional(t.Boolean()),
+            force: t.Optional(t.Boolean()),
           }),
         },
       )
@@ -107,12 +623,12 @@ export function createInstructionRoutes(deps: InstructionRouteDeps) {
       .get(
         "/instructions",
         async ({ query, set }) => {
-          const workingDir = resolveWorkingDir(
+          const wdInput = resolveWorkingDirInput(
             sessionDb,
             query.sessionId,
             query.workingDirectory,
           );
-          if (!workingDir) {
+          if (!wdInput) {
             set.status = 400;
             return {
               error:
@@ -120,35 +636,101 @@ export function createInstructionRoutes(deps: InstructionRouteDeps) {
             };
           }
 
-          // A single filename returns its content; otherwise probe the canonical set.
+          let rootRealPath: string;
+          let dirExists: boolean;
+          try {
+            const resolvedDir = await resolveSafeWorkingDir(
+              wdInput.workingDir,
+              {
+                allowCreate: false,
+                allowedRoot: wdInput.sessionRoot,
+              },
+            );
+            rootRealPath = resolvedDir.realPath;
+            dirExists = resolvedDir.exists;
+          } catch (err) {
+            set.status = 400;
+            return {
+              error: err instanceof Error ? err.message : "Invalid path",
+            };
+          }
+
+          // When an explicit filename is requested, reject invalid names or
+          // symlink escapes with 400 instead of silently dropping them.
+          const manifestEntries = manifestDb
+            ? manifestDb.listFiles(rootRealPath)
+            : [];
+          const manifestByName = new Map(
+            manifestEntries.map((e) => [e.filename, e]),
+          );
+
           const names = query.filename
             ? [query.filename]
-            : Array.from(CANONICAL);
+            : Array.from(new Set([...CANONICAL, ...manifestByName.keys()]));
+
           const files: Array<{
             filename: string;
             path: string;
             exists: boolean;
             content: string | null;
+            managed: boolean;
+            contentHash: string | null;
+            locallyModified: boolean;
+            deliveredAt: string | null;
+            sourceId?: string;
+            sourceScope?: string;
           }> = [];
+
           for (const name of names) {
-            let path: string;
+            let target: { filename: string; filePath: string; exists: boolean };
             try {
-              path = safeJoinWithin(workingDir, safeBasename(name));
-            } catch {
+              target = await resolveContainedInstructionFile(
+                rootRealPath,
+                name,
+                { forWrite: false },
+              );
+            } catch (err) {
+              if (query.filename) {
+                set.status = 400;
+                return {
+                  error:
+                    err instanceof Error ? err.message : "Invalid filename",
+                };
+              }
               continue;
             }
-            const exists = existsSync(path);
+
+            const entry = manifestByName.get(target.filename) ?? null;
             let content: string | null = null;
+            let diskHash: string | null = null;
+            const exists = dirExists && target.exists;
             if (exists) {
               try {
-                content = await readFile(path, "utf8");
+                const raw = await readFile(target.filePath);
+                content = raw.toString("utf8");
+                diskHash = sha256Hex(raw);
               } catch {
                 content = null;
               }
             }
-            files.push({ filename: name, path, exists, content });
+
+            files.push({
+              filename: target.filename,
+              path: target.filePath,
+              exists,
+              content,
+              managed: Boolean(entry),
+              contentHash: diskHash,
+              locallyModified: Boolean(
+                entry && diskHash !== null && diskHash !== entry.contentHash,
+              ),
+              deliveredAt: entry?.updatedAt ?? null,
+              ...(entry?.sourceId ? { sourceId: entry.sourceId } : {}),
+              ...(entry?.sourceScope ? { sourceScope: entry.sourceScope } : {}),
+            });
           }
-          return { workingDirectory: workingDir, files };
+
+          return { workingDirectory: rootRealPath, files };
         },
         {
           query: t.Object({
@@ -159,16 +741,16 @@ export function createInstructionRoutes(deps: InstructionRouteDeps) {
         },
       )
 
-      // ── POST /instructions/delete — remove an instruction file ────────
+      // ── POST /instructions/delete — remove a managed instruction file ─
       .post(
         "/instructions/delete",
         async ({ body, set }) => {
-          const workingDir = resolveWorkingDir(
+          const wdInput = resolveWorkingDirInput(
             sessionDb,
             body.sessionId,
             body.workingDirectory,
           );
-          if (!workingDir) {
+          if (!wdInput) {
             set.status = 400;
             return {
               error:
@@ -176,18 +758,65 @@ export function createInstructionRoutes(deps: InstructionRouteDeps) {
             };
           }
 
-          let filePath: string;
+          let rootRealPath: string;
+          let target: { filename: string; filePath: string; exists: boolean };
           try {
-            filePath = safeJoinWithin(workingDir, safeBasename(body.filename));
+            const resolvedDir = await resolveSafeWorkingDir(
+              wdInput.workingDir,
+              {
+                allowCreate: false,
+                allowedRoot: wdInput.sessionRoot,
+              },
+            );
+            rootRealPath = resolvedDir.realPath;
+            target = await resolveContainedInstructionFile(
+              rootRealPath,
+              body.filename,
+              { forWrite: true },
+            );
           } catch (err) {
             set.status = 400;
             return {
-              error: err instanceof Error ? err.message : "Invalid filename",
+              error: err instanceof Error ? err.message : "Invalid path",
             };
           }
 
+          const manifestEntry =
+            manifestDb?.getFile(rootRealPath, target.filename) ?? null;
+
+          if (target.exists) {
+            if (manifestDb && !manifestEntry && !body.force) {
+              set.status = 409;
+              return {
+                error: `Refusing to delete unmanaged local file '${target.filename}' without force=true`,
+                code: "UNMANAGED_FILE_CONFLICT",
+                filename: target.filename,
+                path: target.filePath,
+                managed: false,
+              };
+            }
+
+            if (manifestEntry && !body.force) {
+              const diskBytes = await readFile(target.filePath);
+              const diskHash = sha256Hex(diskBytes);
+              if (diskHash !== manifestEntry.contentHash) {
+                set.status = 409;
+                return {
+                  error: `Refusing to delete locally modified instruction file '${target.filename}' without force=true`,
+                  code: "LOCAL_MODIFICATION_CONFLICT",
+                  filename: target.filename,
+                  path: target.filePath,
+                  managed: true,
+                };
+              }
+            }
+          }
+
           try {
-            if (existsSync(filePath)) await unlink(filePath);
+            if (target.exists) await unlink(target.filePath);
+            if (manifestDb) {
+              await manifestDb.removeFileDurable(rootRealPath, target.filename);
+            }
           } catch (err) {
             set.status = 500;
             return {
@@ -197,13 +826,19 @@ export function createInstructionRoutes(deps: InstructionRouteDeps) {
                   : "Failed to delete instruction file",
             };
           }
-          return { success: true, path: filePath };
+          return {
+            success: true,
+            filename: target.filename,
+            path: target.filePath,
+            removed: target.exists,
+          };
         },
         {
           body: t.Object({
             filename: t.String({ minLength: 1 }),
             sessionId: t.Optional(t.String()),
             workingDirectory: t.Optional(t.String()),
+            force: t.Optional(t.Boolean()),
           }),
         },
       )

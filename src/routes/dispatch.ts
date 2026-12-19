@@ -16,6 +16,14 @@ import type { ContextDatabase } from "../db/contexts.js";
 import type { SessionDatabase } from "../db/sessions.js";
 import type { LogDatabase } from "../db/logs.js";
 import type { QueueDatabase } from "../db/queue.js";
+import type { ProviderMode } from "../provider.js";
+import {
+  checkRemoteFullAutoGate,
+  isValidPermissionMode,
+  resolveProviderSupportedPermissionModes,
+  type PermissionAwareProvider,
+  type RemoteGateHostServices,
+} from "./permission-guard.js";
 
 export interface DispatchRouteDeps {
   dispatchDb: DispatchedPromptDatabase;
@@ -25,6 +33,7 @@ export interface DispatchRouteDeps {
   logDb: LogDatabase;
   queueDb: QueueDatabase;
   getAIProvider: (agentType: string) => unknown | undefined;
+  hostServices?: RemoteGateHostServices | null;
 }
 
 export function createDispatchRoutes(deps: DispatchRouteDeps) {
@@ -36,6 +45,7 @@ export function createDispatchRoutes(deps: DispatchRouteDeps) {
     logDb,
     queueDb,
     getAIProvider,
+    hostServices,
   } = deps;
 
   /**
@@ -46,17 +56,23 @@ export function createDispatchRoutes(deps: DispatchRouteDeps) {
     dispatchId: string,
     content: string,
     sessionId: string,
-  ): Promise<{ success: boolean; response?: unknown; error?: string }> {
+  ): Promise<{
+    success: boolean;
+    status?: number;
+    code?: string;
+    response?: unknown;
+    error?: string;
+  }> {
     const session = sessionDb.getById(sessionId);
     if (!session) return { success: false, error: "Session not found" };
     if (session.status === "terminated")
       return { success: false, error: "Session is terminated" };
 
     const provider = getAIProvider(session.agentType) as
-      | {
+      | (PermissionAwareProvider & {
           sendPrompt?: (sid: string, prompt: string) => Promise<unknown>;
           createSession?: (config: Record<string, unknown>) => Promise<unknown>;
-        }
+        })
       | undefined;
 
     if (!provider?.sendPrompt) {
@@ -64,6 +80,48 @@ export function createDispatchRoutes(deps: DispatchRouteDeps) {
         success: false,
         error: `Provider '${session.agentType}' not available`,
       };
+    }
+
+    const storedPermissionMode = (
+      session.config as Record<string, unknown> | undefined
+    )?.["permissionMode"];
+    if (isValidPermissionMode(storedPermissionMode)) {
+      const rawMode = (session.config as Record<string, unknown> | undefined)?.[
+        "mode"
+      ];
+      const execMode: ProviderMode =
+        rawMode === "sdk" || rawMode === "cli"
+          ? rawMode
+          : (provider.getMode?.() ?? "cli");
+      if (storedPermissionMode === "plan") {
+        const supported = resolveProviderSupportedPermissionModes(
+          provider,
+          execMode,
+        );
+        if (!supported.includes("plan")) {
+          return {
+            success: false,
+            status: 400,
+            error: `Provider '${session.agentType}' does not support permissionMode 'plan' in '${execMode}' mode`,
+          };
+        }
+      }
+      if (storedPermissionMode === "fullAuto") {
+        const denied = await checkRemoteFullAutoGate(hostServices);
+        if (denied) {
+          hostServices?.audit?.emit?.("ai.permission.full_auto_denied", {
+            route: "POST /dispatch/send",
+            sessionId,
+            agentType: session.agentType,
+          });
+          return {
+            success: false,
+            status: 403,
+            code: "REMOTE_FULL_AUTO_DENIED",
+            error: denied,
+          };
+        }
+      }
     }
 
     dispatchDb.update(dispatchId, { status: "processing" });
@@ -262,11 +320,12 @@ export function createDispatchRoutes(deps: DispatchRouteDeps) {
           );
 
           if (!result.success) {
-            set.status = 500;
+            set.status = result.status ?? 500;
             return {
               status: "failed",
               dispatchId: dispatchRecord.id,
               sessionId,
+              ...(result.code ? { code: result.code } : {}),
               error: result.error,
             };
           }

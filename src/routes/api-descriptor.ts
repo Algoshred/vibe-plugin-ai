@@ -176,7 +176,24 @@ const AI_ENDPOINTS: EndpointDescriptor[] = [
   {
     method: "GET",
     path: "/api/ai/sessions/providers",
-    description: "List available AI providers",
+    description:
+      "List available AI providers with capability & permission metadata",
+  },
+  {
+    method: "GET",
+    path: "/api/ai/providers",
+    description: "List available AI providers with supportedPermissionModes",
+  },
+  {
+    method: "GET",
+    path: "/api/ai/capabilities",
+    description:
+      "List capability and permission-mode metadata for all providers",
+  },
+  {
+    method: "GET",
+    path: "/api/ai/capabilities/:provider",
+    description: "Get capability and permission-mode metadata for a provider",
   },
   {
     method: "GET",
@@ -294,6 +311,31 @@ const AI_ENDPOINTS: EndpointDescriptor[] = [
     method: "GET",
     path: "/api/ai/stats/usage",
     description: "Usage breakdown by provider",
+  },
+
+  // Instruction Files
+  {
+    method: "GET",
+    path: "/api/ai/instructions",
+    description:
+      "Read instruction files and managed manifest state for a working directory",
+  },
+  {
+    method: "POST",
+    path: "/api/ai/instructions",
+    description:
+      "Write or update a single instruction file with path containment and manifest conflict protection",
+  },
+  {
+    method: "POST",
+    path: "/api/ai/instructions/sync",
+    description:
+      "Sync instruction files using a safe KV manifest (only updates/prunes VibeControls-managed files)",
+  },
+  {
+    method: "POST",
+    path: "/api/ai/instructions/delete",
+    description: "Delete a VibeControls-managed instruction file",
   },
 ];
 

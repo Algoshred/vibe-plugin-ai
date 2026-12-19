@@ -15,15 +15,37 @@ import type { DispatchedPromptDatabase } from "../db/dispatched-prompts.js";
 import type { FileDatabase } from "../db/files.js";
 import type { QueueDatabase } from "../db/queue.js";
 import { getDataDir } from "../db/data-dir.js";
-import type { ProviderMode } from "../provider.js";
+import type {
+  AIProviderCapabilities,
+  PermissionMode,
+  ProviderMode,
+} from "../provider.js";
+import {
+  checkRemoteFullAutoGate,
+  isValidPermissionMode,
+  resolveProviderSupportedPermissionModes,
+  validatePermissionModeForProvider,
+  type PermissionAwareProvider,
+  type RemoteGateHostServices,
+} from "./permission-guard.js";
 
 interface AIProviderSummary {
   pluginName: string;
+  name?: string;
+  displayName?: string;
   isDefault: boolean;
+  currentMode?: ProviderMode;
+  defaultMode?: ProviderMode;
   supportedModes?: ProviderMode[];
+  unsupportedModes?: ProviderMode[];
+  supportedPermissionModes?: PermissionMode[];
+  supportedPermissionModesByMode?: Partial<
+    Record<ProviderMode, PermissionMode[]>
+  >;
+  capabilities?: AIProviderCapabilities;
 }
 
-interface ModeAwareProvider {
+interface ModeAwareProvider extends PermissionAwareProvider {
   setMode?: (mode: ProviderMode) => void;
   getSupportedModes?: () => ProviderMode[];
 }
@@ -48,6 +70,7 @@ export interface SessionRouteDeps {
   queueDb?: QueueDatabase;
   getAIProvider: (agentType: string) => unknown | undefined;
   listAIProviders: () => AIProviderSummary[];
+  hostServices?: RemoteGateHostServices | null;
 }
 
 /**
@@ -139,7 +162,18 @@ async function purgeSessionCascade(
 }
 
 export function createSessionRoutes(deps: SessionRouteDeps) {
-  const { sessionDb, logDb, getAIProvider, listAIProviders } = deps;
+  const { sessionDb, logDb, getAIProvider, listAIProviders, hostServices } =
+    deps;
+
+  const resolveEffectiveExecMode = (
+    provider: ModeAwareProvider,
+    explicitMode: unknown,
+    fallbackMode?: unknown,
+  ): ProviderMode => {
+    if (isProviderMode(explicitMode)) return explicitMode;
+    if (isProviderMode(fallbackMode)) return fallbackMode;
+    return provider.getMode?.() ?? "cli";
+  };
 
   return (
     new Elysia()
@@ -190,6 +224,57 @@ export function createSessionRoutes(deps: SessionRouteDeps) {
       .get("/sessions/providers", () => {
         return { providers: listAIProviders() };
       })
+
+      // ── GET /providers — Alias listing available AI providers ─────────
+      .get("/providers", () => {
+        return { providers: listAIProviders() };
+      })
+
+      // ── GET /capabilities — Provider capability + permission metadata ─
+      .get("/capabilities", () => {
+        const providers = listAIProviders().map((p) => ({
+          pluginName: p.pluginName,
+          name: p.name ?? p.pluginName,
+          displayName: p.displayName ?? p.pluginName,
+          currentMode: p.currentMode ?? "cli",
+          supportedModes: p.supportedModes ?? [],
+          supportedPermissionModes: p.supportedPermissionModes ?? [],
+          supportedPermissionModesByMode:
+            p.supportedPermissionModesByMode ?? {},
+          capabilities: p.capabilities,
+        }));
+        return { providers };
+      })
+
+      // ── GET /capabilities/:provider — Single provider capabilities ────
+      .get(
+        "/capabilities/:provider",
+        ({ params, set }) => {
+          const found = listAIProviders().find(
+            (p) =>
+              p.pluginName === params.provider || p.name === params.provider,
+          );
+          if (!found) {
+            set.status = 404;
+            return {
+              error: `Provider '${params.provider}' not found`,
+              availableProviders: listAIProviders().map((p) => p.pluginName),
+            };
+          }
+          return {
+            pluginName: found.pluginName,
+            name: found.name ?? found.pluginName,
+            displayName: found.displayName ?? found.pluginName,
+            currentMode: found.currentMode ?? "cli",
+            supportedModes: found.supportedModes ?? [],
+            supportedPermissionModes: found.supportedPermissionModes ?? [],
+            supportedPermissionModesByMode:
+              found.supportedPermissionModesByMode ?? {},
+            capabilities: found.capabilities,
+          };
+        },
+        { params: t.Object({ provider: t.String() }) },
+      )
 
       // ── GET /sessions/:id — Get session detail ────────────────────────
       .get(
@@ -258,6 +343,53 @@ export function createSessionRoutes(deps: SessionRouteDeps) {
                 availableProviders: listAIProviders(),
               };
             }
+          }
+
+          // Validate permissionMode against provider capabilities BEFORE
+          // mutating provider mode or creating a session (BOFF-25846).
+          const effectiveExecMode = resolveEffectiveExecMode(
+            provider as ModeAwareProvider,
+            requestedMode,
+          );
+          if (config["permissionMode"] !== undefined) {
+            const pmCheck = validatePermissionModeForProvider({
+              permissionMode: config["permissionMode"],
+              provider: provider as ModeAwareProvider,
+              agentType: body.agentType,
+              execMode: effectiveExecMode,
+              allowSdkDefaultAcceptEdits: true,
+            });
+            if (!pmCheck.ok) {
+              set.status = pmCheck.status;
+              return {
+                error: pmCheck.error,
+                supportedPermissionModes: pmCheck.supportedPermissionModes,
+              };
+            }
+            if (pmCheck.mode === undefined) {
+              delete config["permissionMode"];
+            } else {
+              config["permissionMode"] = pmCheck.mode;
+            }
+
+            if (pmCheck.mode === "fullAuto") {
+              const denied = await checkRemoteFullAutoGate(hostServices);
+              if (denied) {
+                hostServices?.audit?.emit?.("ai.permission.full_auto_denied", {
+                  route: "POST /sessions",
+                  agentType: body.agentType,
+                });
+                set.status = 403;
+                return {
+                  error: "Forbidden",
+                  code: "REMOTE_FULL_AUTO_DENIED",
+                  message: denied,
+                };
+              }
+            }
+          }
+
+          if (isProviderMode(requestedMode)) {
             provider.setMode?.(requestedMode);
           }
 
@@ -362,33 +494,94 @@ export function createSessionRoutes(deps: SessionRouteDeps) {
                 availableProviders: listAIProviders(),
               };
             }
+          }
+
+          // Validate permissionMode BEFORE switching mode, mutating config, or
+          // executing the prompt (BOFF-25846). Never silently downgrade `plan`
+          // to unrestricted execution, and enforce the host-evaluated remote
+          // fullAuto gate via HostServices.denyNonLocalMutation.
+          const effectiveExecMode = resolveEffectiveExecMode(
+            provider as ModeAwareProvider,
+            modeOverride,
+            (session.config as Record<string, unknown> | undefined)?.["mode"],
+          );
+          const modelOverride = (body as Record<string, unknown>).model as
+            string | undefined;
+          const rawPermissionModeOverride = (body as Record<string, unknown>)
+            .permissionMode;
+          let permissionModeOverride: PermissionMode | undefined;
+          if (rawPermissionModeOverride !== undefined) {
+            const pmCheck = validatePermissionModeForProvider({
+              permissionMode: rawPermissionModeOverride,
+              provider: provider as ModeAwareProvider,
+              agentType: targetAgentType,
+              execMode: effectiveExecMode,
+            });
+            if (!pmCheck.ok) {
+              set.status = pmCheck.status;
+              return {
+                error: pmCheck.error,
+                supportedPermissionModes: pmCheck.supportedPermissionModes,
+              };
+            }
+            permissionModeOverride = pmCheck.mode;
+          }
+
+          const storedPermissionMode = (
+            session.config as Record<string, unknown> | undefined
+          )?.["permissionMode"];
+          const effectivePermissionMode =
+            permissionModeOverride ??
+            (isValidPermissionMode(storedPermissionMode)
+              ? storedPermissionMode
+              : undefined);
+
+          // If the session already carries `plan`, refuse to run on a provider
+          // or mode that does not genuinely enforce `plan` (never silently
+          // downgrade read-only protection).
+          if (effectivePermissionMode === "plan") {
+            const supported = resolveProviderSupportedPermissionModes(
+              provider as ModeAwareProvider,
+              effectiveExecMode,
+            );
+            if (!supported.includes("plan")) {
+              set.status = 400;
+              return {
+                error: `Provider '${targetAgentType}' does not support permissionMode 'plan' in '${effectiveExecMode}' mode`,
+                supportedPermissionModes: supported,
+              };
+            }
+          }
+
+          // Gate `fullAuto` (whether passed per-request or persisted on the
+          // session) behind HostServices.denyNonLocalMutation.
+          if (effectivePermissionMode === "fullAuto") {
+            const denied = await checkRemoteFullAutoGate(hostServices);
+            if (denied) {
+              logDb.append({
+                sessionId: params.id,
+                type: "event",
+                content: "Blocked remote fullAuto execution",
+              });
+              hostServices?.audit?.emit?.("ai.permission.full_auto_denied", {
+                route: "POST /sessions/:id/send",
+                sessionId: params.id,
+                agentType: targetAgentType,
+              });
+              set.status = 403;
+              return {
+                error: "Forbidden",
+                code: "REMOTE_FULL_AUTO_DENIED",
+                message: denied,
+              };
+            }
+          }
+
+          if (isProviderMode(modeOverride)) {
             // Call setMode on the provider object to preserve `this` binding
             (provider as ModeAwareProvider).setMode?.(modeOverride);
           }
 
-          // If a model / permission-mode override is provided, update the
-          // provider session config. permissionMode is forwarded the same way
-          // model is so the user can change autonomy mid-session.
-          const modelOverride = (body as Record<string, unknown>).model as
-            string | undefined;
-          // Read via the untyped body cast (the override path), so guard the
-          // value here too — the schema above tightens the typed `body`, but
-          // this cast bypasses it. Reject garbage rather than silently
-          // forwarding it (the adapter's acceptEdits fallback is defence-in-depth,
-          // not the boundary check).
-          const permissionModeOverride = (body as Record<string, unknown>)
-            .permissionMode as string | undefined;
-          if (
-            permissionModeOverride !== undefined &&
-            !["plan", "acceptEdits", "fullAuto"].includes(
-              permissionModeOverride,
-            )
-          ) {
-            set.status = 400;
-            return {
-              error: `Invalid permissionMode '${permissionModeOverride}'. Must be plan, acceptEdits, or fullAuto.`,
-            };
-          }
           if (
             modelOverride ||
             permissionModeOverride ||
@@ -403,15 +596,19 @@ export function createSessionRoutes(deps: SessionRouteDeps) {
               | undefined;
             if (configureSession) {
               try {
-                await configureSession(params.id, {
+                await configureSession.call(provider, params.id, {
                   model: modelOverride || undefined,
                   agentType: targetAgentType,
                   // `undefined` is harmless in a config object; the outer `if`
                   // already guards the whole block.
                   permissionMode: permissionModeOverride,
                 });
-              } catch {
-                // Best-effort config update
+              } catch (err) {
+                const msg = err instanceof Error ? err.message : String(err);
+                if (!msg.toLowerCase().includes("not found")) {
+                  set.status = 400;
+                  return { error: msg };
+                }
               }
             }
             // Persist permissionMode into stored session config AND refresh the
@@ -555,13 +752,7 @@ export function createSessionRoutes(deps: SessionRouteDeps) {
             agentType: t.Optional(t.String()),
             model: t.Optional(t.String()),
             mode: t.Optional(t.String()),
-            permissionMode: t.Optional(
-              t.Union([
-                t.Literal("plan"),
-                t.Literal("acceptEdits"),
-                t.Literal("fullAuto"),
-              ]),
-            ),
+            permissionMode: t.Optional(t.String()),
             conversationHistory: t.Optional(
               t.Array(
                 t.Object({
@@ -654,13 +845,51 @@ export function createSessionRoutes(deps: SessionRouteDeps) {
           }
 
           const provider = getAIProvider(session.agentType) as
-            | {
+            | (ModeAwareProvider & {
                 configureSession?: (
                   sessionId: string,
                   config: Record<string, unknown>,
                 ) => Promise<void>;
-              }
+              })
             | undefined;
+
+          const incomingConfig = (body.config ?? {}) as Record<string, unknown>;
+          if (incomingConfig["permissionMode"] !== undefined) {
+            const effectiveExecMode = resolveEffectiveExecMode(
+              provider ?? {},
+              incomingConfig["mode"],
+              (session.config as Record<string, unknown> | undefined)?.["mode"],
+            );
+            const pmCheck = validatePermissionModeForProvider({
+              permissionMode: incomingConfig["permissionMode"],
+              provider,
+              agentType: session.agentType,
+              execMode: effectiveExecMode,
+            });
+            if (!pmCheck.ok) {
+              set.status = pmCheck.status;
+              return {
+                error: pmCheck.error,
+                supportedPermissionModes: pmCheck.supportedPermissionModes,
+              };
+            }
+            if (pmCheck.mode === "fullAuto") {
+              const denied = await checkRemoteFullAutoGate(hostServices);
+              if (denied) {
+                hostServices?.audit?.emit?.("ai.permission.full_auto_denied", {
+                  route: "PUT /sessions/:id/config",
+                  sessionId: params.id,
+                  agentType: session.agentType,
+                });
+                set.status = 403;
+                return {
+                  error: "Forbidden",
+                  code: "REMOTE_FULL_AUTO_DENIED",
+                  message: denied,
+                };
+              }
+            }
+          }
 
           // Update local config
           const mergedConfig = { ...session.config, ...body.config };

@@ -9,15 +9,24 @@
 import { Elysia, t } from "elysia";
 import type { SessionDatabase } from "../db/sessions.js";
 import type { LogDatabase } from "../db/logs.js";
+import type { ProviderMode } from "../provider.js";
+import {
+  checkRemoteFullAutoGate,
+  isValidPermissionMode,
+  resolveProviderSupportedPermissionModes,
+  type PermissionAwareProvider,
+  type RemoteGateHostServices,
+} from "./permission-guard.js";
 
 export interface StreamRouteDeps {
   sessionDb: SessionDatabase;
   logDb: LogDatabase;
   getAIProvider: (agentType: string) => unknown | undefined;
+  hostServices?: RemoteGateHostServices | null;
 }
 
 export function createStreamRoutes(deps: StreamRouteDeps) {
-  const { sessionDb, logDb, getAIProvider } = deps;
+  const { sessionDb, logDb, getAIProvider, hostServices } = deps;
 
   return (
     new Elysia()
@@ -36,7 +45,7 @@ export function createStreamRoutes(deps: StreamRouteDeps) {
           }
 
           const provider = getAIProvider(session.agentType) as
-            | {
+            | (PermissionAwareProvider & {
                 streamPrompt?: (
                   sessionId: string,
                   prompt: string,
@@ -50,12 +59,55 @@ export function createStreamRoutes(deps: StreamRouteDeps) {
                 createSession?: (
                   config: Record<string, unknown>,
                 ) => Promise<unknown>;
-              }
+              })
             | undefined;
 
           if (!provider) {
             set.status = 500;
             return { error: `Provider '${session.agentType}' not available` };
+          }
+
+          // Enforce autonomy/permission-mode invariants on streaming path too (BOFF-25846).
+          const storedPermissionMode = (
+            session.config as Record<string, unknown> | undefined
+          )?.["permissionMode"];
+          if (isValidPermissionMode(storedPermissionMode)) {
+            const rawMode = (
+              session.config as Record<string, unknown> | undefined
+            )?.["mode"];
+            const execMode: ProviderMode =
+              rawMode === "sdk" || rawMode === "cli"
+                ? rawMode
+                : (provider.getMode?.() ?? "cli");
+            if (storedPermissionMode === "plan") {
+              const supported = resolveProviderSupportedPermissionModes(
+                provider,
+                execMode,
+              );
+              if (!supported.includes("plan")) {
+                set.status = 400;
+                return {
+                  error: `Provider '${session.agentType}' does not support permissionMode 'plan' in '${execMode}' mode`,
+                  supportedPermissionModes: supported,
+                };
+              }
+            }
+            if (storedPermissionMode === "fullAuto") {
+              const denied = await checkRemoteFullAutoGate(hostServices);
+              if (denied) {
+                hostServices?.audit?.emit?.("ai.permission.full_auto_denied", {
+                  route: "POST /sessions/:id/stream",
+                  sessionId: params.id,
+                  agentType: session.agentType,
+                });
+                set.status = 403;
+                return {
+                  error: "Forbidden",
+                  code: "REMOTE_FULL_AUTO_DENIED",
+                  message: denied,
+                };
+              }
+            }
           }
 
           sessionDb.update(params.id, { status: "processing" });
