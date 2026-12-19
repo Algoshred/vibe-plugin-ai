@@ -19,6 +19,7 @@ import { LogDatabase } from "./db/logs.js";
 import { DispatchedPromptDatabase } from "./db/dispatched-prompts.js";
 import { QueueDatabase } from "./db/queue.js";
 import { FileDatabase } from "./db/files.js";
+import { InstructionManifestDatabase } from "./db/instruction-manifest.js";
 import { createPromptRoutes } from "./routes/prompts.js";
 import { createContextRoutes } from "./routes/contexts.js";
 import { createSessionRoutes } from "./routes/sessions.js";
@@ -81,7 +82,12 @@ import { BoundLogger } from "@vibecontrols/plugin-sdk/log";
 import { TelemetryEmitter } from "@vibecontrols/plugin-sdk/telemetry";
 
 import type { StorageProvider } from "./db/storage-provider-types.js";
-import type { ProviderMode } from "./provider.js";
+import type {
+  AIProviderCapabilities,
+  PermissionMode,
+  ProviderMode,
+} from "./provider.js";
+import { resolveProviderSupportedPermissionModes } from "./routes/permission-guard.js";
 
 export type { ProfileContext, VibePlugin, VibePluginFactory };
 
@@ -97,6 +103,11 @@ export interface AIProviderSummary {
   supportedModes: ProviderMode[];
   unsupportedModes: ProviderMode[];
   modes: Record<ProviderMode, boolean>;
+  supportedPermissionModes: PermissionMode[];
+  supportedPermissionModesByMode: Partial<
+    Record<ProviderMode, PermissionMode[]>
+  >;
+  capabilities?: AIProviderCapabilities;
   prereqApiPrefix?: string;
 }
 
@@ -104,6 +115,8 @@ interface RegisteredAIProvider {
   readonly name?: string;
   getMode?: () => ProviderMode;
   getSupportedModes?: () => ProviderMode[];
+  getSupportedPermissionModes?: (mode?: ProviderMode) => PermissionMode[];
+  getCapabilities?: () => AIProviderCapabilities;
   getDisplayName?: () => string;
   getPrereqApiPrefix?: () => string;
 }
@@ -181,6 +194,12 @@ export interface HostServices extends Omit<
   cliContributors?: CliContributorRegistryLike;
   logger?: AIPluginLogger;
   config?: Record<string, unknown>;
+  /**
+   * Host-evaluated local-only mutation gate (BOFF-25846 Phase 1, shipped in
+   * vibecontrols-agent PR #163). Optional for backwards compatibility with
+   * older agent versions (fail-closed when absent).
+   */
+  denyNonLocalMutation?: (envOverride: string) => Promise<string | null>;
 }
 
 /**
@@ -462,6 +481,7 @@ export const createPlugin: VibePluginFactory = (
   let dispatchDb: DispatchedPromptDatabase | null = null;
   let queueDb: QueueDatabase | null = null;
   let fileDb: FileDatabase | null = null;
+  let instructionManifestDb: InstructionManifestDatabase | null = null;
   let queueProcessor: QueueProcessor | null = null;
   let hostServicesRef: HostServices | null = null;
 
@@ -488,6 +508,8 @@ export const createPlugin: VibePluginFactory = (
     requireDb(dispatchDb, "DispatchedPromptDatabase");
   const getQueueDb = (): QueueDatabase => requireDb(queueDb, "QueueDatabase");
   const getFileDb = (): FileDatabase => requireDb(fileDb, "FileDatabase");
+  const getInstructionManifestDb = (): InstructionManifestDatabase =>
+    requireDb(instructionManifestDb, "InstructionManifestDatabase");
 
   const getAIProvider = (agentType: string): unknown | undefined =>
     hostServicesRef?.serviceRegistry?.getProviderByName("ai", agentType);
@@ -512,6 +534,25 @@ export const createPlugin: VibePluginFactory = (
         ? currentMode
         : (supportedModes[0] ?? "cli");
 
+      const supportedPermissionModes = resolveProviderSupportedPermissionModes(
+        provider,
+        currentMode,
+      );
+      const supportedPermissionModesByMode: Partial<
+        Record<ProviderMode, PermissionMode[]>
+      > = {};
+      for (const m of supportedModes) {
+        supportedPermissionModesByMode[m] =
+          resolveProviderSupportedPermissionModes(provider, m);
+      }
+      const rawCapabilities = provider?.getCapabilities?.();
+      const capabilities: AIProviderCapabilities | undefined = rawCapabilities
+        ? {
+            ...rawCapabilities,
+            supportedPermissionModes,
+          }
+        : undefined;
+
       return {
         pluginName: entry.pluginName,
         name: provider?.name ?? entry.pluginName,
@@ -526,6 +567,9 @@ export const createPlugin: VibePluginFactory = (
           sdk: supportedModes.includes("sdk"),
           cli: supportedModes.includes("cli"),
         },
+        supportedPermissionModes,
+        supportedPermissionModesByMode,
+        ...(capabilities ? { capabilities } : {}),
         prereqApiPrefix: provider?.getPrereqApiPrefix?.(),
       };
     });
@@ -628,7 +672,8 @@ export const createPlugin: VibePluginFactory = (
         logDb &&
         dispatchDb &&
         queueDb &&
-        fileDb
+        fileDb &&
+        instructionManifestDb
       ) {
         await Promise.all([
           promptDb.hydrate(),
@@ -638,6 +683,7 @@ export const createPlugin: VibePluginFactory = (
           dispatchDb.hydrate(),
           queueDb.hydrate(),
           fileDb.hydrate(),
+          instructionManifestDb.hydrate(),
         ]);
       }
 
@@ -685,6 +731,10 @@ export const createPlugin: VibePluginFactory = (
       if (fileDb) {
         fileDb.close();
         fileDb = null;
+      }
+      if (instructionManifestDb) {
+        instructionManifestDb.close();
+        instructionManifestDb = null;
       }
 
       hostServicesRef = null;
@@ -738,6 +788,10 @@ export const createPlugin: VibePluginFactory = (
       dispatchDb = new DispatchedPromptDatabase(storage, kvLogger);
       queueDb = new QueueDatabase(storage, kvLogger);
       fileDb = new FileDatabase(storage, kvLogger);
+      instructionManifestDb = new InstructionManifestDatabase(
+        storage,
+        kvLogger,
+      );
 
       const app = new Elysia();
 
@@ -769,6 +823,7 @@ export const createPlugin: VibePluginFactory = (
           queueDb: getQueueDb(),
           getAIProvider,
           listAIProviders,
+          hostServices: deps?.hostServices,
         }),
         createDispatchRoutes({
           dispatchDb: getDispatchDb(),
@@ -778,6 +833,7 @@ export const createPlugin: VibePluginFactory = (
           logDb: getLogDb(),
           queueDb: getQueueDb(),
           getAIProvider,
+          hostServices: deps?.hostServices,
         }),
         createPromptRoutes(getPromptDb()),
         createContextRoutes(getContextDb()),
@@ -785,6 +841,7 @@ export const createPlugin: VibePluginFactory = (
           sessionDb: getSessionDb(),
           logDb: getLogDb(),
           getAIProvider,
+          hostServices: deps?.hostServices,
         }),
         createFileRoutes({
           sessionDb: getSessionDb(),
@@ -811,7 +868,10 @@ export const createPlugin: VibePluginFactory = (
         createQueueRoutes(getQueueDb()),
         createStatsRoutes(getSessionDb(), getLogDb()),
         createApiDescriptorRoutes(),
-        createInstructionRoutes({ sessionDb: getSessionDb() }),
+        createInstructionRoutes({
+          sessionDb: getSessionDb(),
+          manifestDb: getInstructionManifestDb(),
+        }),
         createContextFileRoutes({ sessionDb: getSessionDb() }),
       ];
 

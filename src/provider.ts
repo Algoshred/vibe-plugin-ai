@@ -191,6 +191,12 @@ export interface AIProviderDescriptor extends AIProviderModeMetadata {
   displayName: string;
   /** Standard prereq endpoint prefix, if the provider exposes one. */
   prereqApiPrefix?: string;
+  /** Permission modes genuinely enforced in the provider's current mode. */
+  supportedPermissionModes?: PermissionMode[];
+  /** Permission modes genuinely enforced per execution mode (sdk/cli). */
+  supportedPermissionModesByMode?: Partial<
+    Record<ProviderMode, PermissionMode[]>
+  >;
 }
 
 export interface AIModelInfo {
@@ -231,6 +237,8 @@ export interface AIProviderCapabilities {
   cancelSupport: boolean;
   /** Supports listing available models */
   modelListing: boolean;
+  /** Permission/autonomy modes genuinely enforced by the provider in its current mode */
+  supportedPermissionModes?: PermissionMode[];
 }
 
 export interface AIFileAttachment {
@@ -377,6 +385,12 @@ export interface AIAgentProvider {
    * Modes this provider actually supports. Optional — defaults to current mode.
    */
   getSupportedModes?(): ProviderMode[];
+
+  /**
+   * Autonomy / permission modes genuinely enforced by this provider (optionally
+   * queried for a specific execution mode: "sdk" or "cli").
+   */
+  getSupportedPermissionModes?(mode?: ProviderMode): PermissionMode[];
 
   /**
    * Display label used by provider selectors.

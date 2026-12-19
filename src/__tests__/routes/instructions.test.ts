@@ -1,0 +1,448 @@
+/**
+ * BOFF-25847: Instruction Files & Safe KV-Manifest Sync Tests
+ *
+ * Verifies:
+ *  - POST /instructions, GET /instructions, POST /instructions/sync, POST /instructions/delete
+ *  - Strict filename validation & `realpath` symlink containment
+ *  - Rejection of `..`, path separators, symlinks escaping workspace root,
+ *    dangling symlinks, internal symlinks on write, and session root escape
+ *  - Rejection of oversized single-file and sync payloads (HTTP 413)
+ *  - Safe KV manifest tracking ONLY VibeControls-managed instruction files:
+ *    - Never overwrites unmanaged user-authored files without `force: true`
+ *    - Never overwrites locally edited managed files without `force: true`
+ *    - Sync pruning deletes ONLY unmodified VibeControls-managed files
+ */
+import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import {
+  existsSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createMockStorage } from "../helpers/mock-storage.js";
+import { SessionDatabase } from "../../db/sessions.js";
+import { InstructionManifestDatabase } from "../../db/instruction-manifest.js";
+import {
+  MAX_INSTRUCTION_FILE_BYTES,
+  MAX_SYNC_FILES,
+  createInstructionRoutes,
+} from "../../routes/instructions.js";
+
+describe("BOFF-25847: /instructions & /instructions/sync safety", () => {
+  let workDir: string;
+  let outsideDir: string;
+  let sessionDb: SessionDatabase;
+  let manifestDb: InstructionManifestDatabase;
+  let app: ReturnType<typeof createInstructionRoutes>;
+
+  beforeEach(async () => {
+    workDir = mkdtempSync(join(tmpdir(), "vibe-instr-work-"));
+    outsideDir = mkdtempSync(join(tmpdir(), "vibe-instr-outside-"));
+    const storage = createMockStorage();
+    sessionDb = new SessionDatabase(storage);
+    manifestDb = new InstructionManifestDatabase(storage);
+    await Promise.all([sessionDb.hydrate(), manifestDb.hydrate()]);
+    app = createInstructionRoutes({ sessionDb, manifestDb });
+  });
+
+  afterEach(() => {
+    rmSync(workDir, { recursive: true, force: true });
+    rmSync(outsideDir, { recursive: true, force: true });
+  });
+
+  it("writes, reads, updates, and deletes VibeControls-managed instruction files via KV manifest", async () => {
+    // 1. Write AGENTS.md
+    const writeRes = await app.handle(
+      new Request("http://localhost/instructions", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          workingDirectory: workDir,
+          filename: "AGENTS.md",
+          content: "# Rules v1\nNever run rm -rf.",
+          sourceId: "instr-1",
+          sourceScope: "agent",
+        }),
+      }),
+    );
+    expect(writeRes.status).toBe(201);
+    const writeBody = (await writeRes.json()) as {
+      status: string;
+      managed: boolean;
+      deliveredAt: string;
+    };
+    expect(writeBody.status).toBe("written");
+    expect(writeBody.managed).toBe(true);
+    expect(readFileSync(join(workDir, "AGENTS.md"), "utf8")).toBe(
+      "# Rules v1\nNever run rm -rf.",
+    );
+
+    // 2. GET /instructions reports managed metadata
+    const getRes = await app.handle(
+      new Request(
+        `http://localhost/instructions?workingDirectory=${encodeURIComponent(workDir)}`,
+      ),
+    );
+    expect(getRes.status).toBe(200);
+    const getBody = (await getRes.json()) as {
+      files: Array<{
+        filename: string;
+        exists: boolean;
+        managed: boolean;
+        locallyModified: boolean;
+        sourceId?: string;
+      }>;
+    };
+    const agents = getBody.files.find((f) => f.filename === "AGENTS.md");
+    expect(agents?.exists).toBe(true);
+    expect(agents?.managed).toBe(true);
+    expect(agents?.locallyModified).toBe(false);
+    expect(agents?.sourceId).toBe("instr-1");
+
+    // 3. Updating managed file succeeds cleanly
+    const updateRes = await app.handle(
+      new Request("http://localhost/instructions", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          workingDirectory: workDir,
+          filename: "AGENTS.md",
+          content: "# Rules v2\nUpdated rules.",
+        }),
+      }),
+    );
+    expect(updateRes.status).toBe(201);
+    expect(((await updateRes.json()) as { status: string }).status).toBe(
+      "updated",
+    );
+
+    // 4. Deleting managed unmodified file succeeds
+    const delRes = await app.handle(
+      new Request("http://localhost/instructions/delete", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          workingDirectory: workDir,
+          filename: "AGENTS.md",
+        }),
+      }),
+    );
+    expect(delRes.status).toBe(200);
+    expect(existsSync(join(workDir, "AGENTS.md"))).toBe(false);
+  });
+
+  it("refuses to overwrite or delete unmanaged user-authored files or locally edited files without force=true", async () => {
+    // User already wrote CLAUDE.md manually
+    writeFileSync(join(workDir, "CLAUDE.md"), "# User hand-written rules\n");
+
+    const overwriteRes = await app.handle(
+      new Request("http://localhost/instructions", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          workingDirectory: workDir,
+          filename: "CLAUDE.md",
+          content: "# Overwritten by platform",
+        }),
+      }),
+    );
+    expect(overwriteRes.status).toBe(409);
+    expect(((await overwriteRes.json()) as { code: string }).code).toBe(
+      "UNMANAGED_FILE_CONFLICT",
+    );
+    expect(readFileSync(join(workDir, "CLAUDE.md"), "utf8")).toBe(
+      "# User hand-written rules\n",
+    );
+
+    // Delete unmanaged file also refused
+    const deleteRes = await app.handle(
+      new Request("http://localhost/instructions/delete", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          workingDirectory: workDir,
+          filename: "CLAUDE.md",
+        }),
+      }),
+    );
+    expect(deleteRes.status).toBe(409);
+    expect(existsSync(join(workDir, "CLAUDE.md"))).toBe(true);
+
+    // Write a managed file then edit it locally
+    await app.handle(
+      new Request("http://localhost/instructions", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          workingDirectory: workDir,
+          filename: "AGENTS.md",
+          content: "# Platform v1",
+        }),
+      }),
+    );
+    writeFileSync(join(workDir, "AGENTS.md"), "# Locally customized by user");
+
+    const modConflict = await app.handle(
+      new Request("http://localhost/instructions", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          workingDirectory: workDir,
+          filename: "AGENTS.md",
+          content: "# Platform v2",
+        }),
+      }),
+    );
+    expect(modConflict.status).toBe(409);
+    expect(((await modConflict.json()) as { code: string }).code).toBe(
+      "LOCAL_MODIFICATION_CONFLICT",
+    );
+
+    // Explicit force=true succeeds
+    const forceRes = await app.handle(
+      new Request("http://localhost/instructions", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          workingDirectory: workDir,
+          filename: "AGENTS.md",
+          content: "# Platform v2",
+          force: true,
+        }),
+      }),
+    );
+    expect(forceRes.status).toBe(201);
+    expect(readFileSync(join(workDir, "AGENTS.md"), "utf8")).toBe(
+      "# Platform v2",
+    );
+  });
+
+  it("POST /instructions/sync writes/updates/prunes ONLY VibeControls-managed files and protects user files", async () => {
+    // User-authored files on disk
+    writeFileSync(join(workDir, "CLAUDE.md"), "# User CLAUDE.md");
+    writeFileSync(join(workDir, "README.md"), "# Repo README");
+
+    // First sync: AGENTS.md (new), GEMINI.md (new), CLAUDE.md (conflict with user file)
+    const sync1 = await app.handle(
+      new Request("http://localhost/instructions/sync", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          workingDirectory: workDir,
+          files: [
+            { filename: "AGENTS.md", content: "# Managed AGENTS v1" },
+            { filename: "GEMINI.md", content: "# Managed GEMINI v1" },
+            { filename: "CLAUDE.md", content: "# Platform CLAUDE" },
+          ],
+        }),
+      }),
+    );
+    expect(sync1.status).toBe(200);
+    const body1 = (await sync1.json()) as {
+      written: string[];
+      conflicts: Array<{ filename: string; code: string }>;
+      managedFiles: string[];
+    };
+    expect(body1.written.sort()).toEqual(["AGENTS.md", "GEMINI.md"]);
+    expect(body1.conflicts).toHaveLength(1);
+    expect(body1.conflicts[0]?.filename).toBe("CLAUDE.md");
+    expect(body1.conflicts[0]?.code).toBe("UNMANAGED_FILE_CONFLICT");
+    expect(body1.managedFiles.sort()).toEqual(["AGENTS.md", "GEMINI.md"]);
+    // User files untouched!
+    expect(readFileSync(join(workDir, "CLAUDE.md"), "utf8")).toBe(
+      "# User CLAUDE.md",
+    );
+    expect(readFileSync(join(workDir, "README.md"), "utf8")).toBe(
+      "# Repo README",
+    );
+
+    // Second sync: remove GEMINI.md from desired list, update AGENTS.md
+    const sync2 = await app.handle(
+      new Request("http://localhost/instructions/sync", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          workingDirectory: workDir,
+          files: [{ filename: "AGENTS.md", content: "# Managed AGENTS v2" }],
+        }),
+      }),
+    );
+    expect(sync2.status).toBe(200);
+    const body2 = (await sync2.json()) as {
+      updated: string[];
+      removed: string[];
+      managedFiles: string[];
+    };
+    expect(body2.updated).toEqual(["AGENTS.md"]);
+    expect(body2.removed).toEqual(["GEMINI.md"]);
+    expect(body2.managedFiles).toEqual(["AGENTS.md"]);
+    expect(existsSync(join(workDir, "GEMINI.md"))).toBe(false);
+    // User files STILL untouched!
+    expect(readFileSync(join(workDir, "CLAUDE.md"), "utf8")).toBe(
+      "# User CLAUDE.md",
+    );
+    expect(readFileSync(join(workDir, "README.md"), "utf8")).toBe(
+      "# Repo README",
+    );
+  });
+
+  it("rejects path traversal, symlinks escaping workspace root, dangling symlinks, and session root escape", async () => {
+    const outsideTarget = join(outsideDir, "secret.txt");
+    writeFileSync(outsideTarget, "SECRET");
+
+    // 1. Traversal & separators rejected with 400
+    for (const badName of [
+      "../escape.md",
+      "../../etc/passwd",
+      "sub/AGENTS.md",
+      "sub\\AGENTS.md",
+      "..",
+      ".",
+    ]) {
+      const res = await app.handle(
+        new Request("http://localhost/instructions", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            workingDirectory: workDir,
+            filename: badName,
+            content: "pwned",
+          }),
+        }),
+      );
+      expect(res.status).toBe(400);
+    }
+
+    // 2. Symlink pointing outside workspace root rejected on POST, sync, GET, delete
+    symlinkSync(outsideTarget, join(workDir, "AGENTS.md"));
+
+    const writeSym = await app.handle(
+      new Request("http://localhost/instructions", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          workingDirectory: workDir,
+          filename: "AGENTS.md",
+          content: "OVERWRITTEN",
+          force: true,
+        }),
+      }),
+    );
+    expect(writeSym.status).toBe(400);
+    expect(readFileSync(outsideTarget, "utf8")).toBe("SECRET");
+
+    const syncSym = await app.handle(
+      new Request("http://localhost/instructions/sync", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          workingDirectory: workDir,
+          files: [
+            { filename: "CLAUDE.md", content: "should not be written" },
+            { filename: "AGENTS.md", content: "OVERWRITTEN" },
+          ],
+          force: true,
+        }),
+      }),
+    );
+    expect(syncSym.status).toBe(400);
+    // Pre-validation prevented partial write of CLAUDE.md too
+    expect(existsSync(join(workDir, "CLAUDE.md"))).toBe(false);
+
+    const readSym = await app.handle(
+      new Request(
+        `http://localhost/instructions?workingDirectory=${encodeURIComponent(workDir)}&filename=AGENTS.md`,
+      ),
+    );
+    expect(readSym.status).toBe(400);
+
+    const delSym = await app.handle(
+      new Request("http://localhost/instructions/delete", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          workingDirectory: workDir,
+          filename: "AGENTS.md",
+          force: true,
+        }),
+      }),
+    );
+    expect(delSym.status).toBe(400);
+    expect(readFileSync(outsideTarget, "utf8")).toBe("SECRET");
+
+    // 3. Dangling symlink pointing outside workspace root rejected on write
+    const danglingTarget = join(outsideDir, "does-not-exist-yet.md");
+    symlinkSync(danglingTarget, join(workDir, "GEMINI.md"));
+    const danglingRes = await app.handle(
+      new Request("http://localhost/instructions", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          workingDirectory: workDir,
+          filename: "GEMINI.md",
+          content: "should never be created outside",
+          force: true,
+        }),
+      }),
+    );
+    expect(danglingRes.status).toBe(400);
+    expect(existsSync(danglingTarget)).toBe(false);
+
+    // 4. Explicit workingDirectory escaping session's workingDirectory rejected
+    const session = await sessionDb.create({
+      name: "scoped",
+      agentType: "claude",
+      providerPlugin: "claude",
+      config: { workingDirectory: workDir },
+    });
+    const escapeWd = await app.handle(
+      new Request("http://localhost/instructions", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          sessionId: session.id,
+          workingDirectory: outsideDir,
+          filename: "CLAUDE.md",
+          content: "escape",
+        }),
+      }),
+    );
+    expect(escapeWd.status).toBe(400);
+  });
+
+  it("rejects oversized single-file and sync payloads with HTTP 413", async () => {
+    const oversized = "x".repeat(MAX_INSTRUCTION_FILE_BYTES + 1);
+    const singleRes = await app.handle(
+      new Request("http://localhost/instructions", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          workingDirectory: workDir,
+          filename: "AGENTS.md",
+          content: oversized,
+        }),
+      }),
+    );
+    expect(singleRes.status).toBe(413);
+
+    const tooManyFiles = Array.from({ length: MAX_SYNC_FILES + 1 }, (_, i) => ({
+      filename: `rule-${i}.md`,
+      content: "ok",
+    }));
+    const syncTooMany = await app.handle(
+      new Request("http://localhost/instructions/sync", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          workingDirectory: workDir,
+          files: tooManyFiles,
+        }),
+      }),
+    );
+    expect(syncTooMany.status).toBe(413);
+  });
+});
